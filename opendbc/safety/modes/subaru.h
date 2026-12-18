@@ -111,6 +111,8 @@ static void subaru_rx_hook(const CANPacket_t *msg) {
     int lkas_hud = (msg->data[2] & 0x0CU) >> 2U;
     if ((lkas_hud >= 1) && (lkas_hud <= 3)) {
       mads_button_press = MADS_BUTTON_PRESSED;
+    } else {
+      mads_button_press = MADS_BUTTON_NOT_PRESSED;
     }
   }
 
@@ -154,6 +156,7 @@ static bool subaru_tx_hook(const CANPacket_t *msg) {
 
     .min_transmission_rpm = 0,
     .max_transmission_rpm = 3600,
+    .inactive_transmission_rpm = 0,
   };
 
   bool tx = true;
@@ -170,10 +173,12 @@ static bool subaru_tx_hook(const CANPacket_t *msg) {
     violation |= steer_torque_cmd_checks(desired_torque, steer_req, limits);
   }
 
-  // check es_brake brake_pressure limits
+  // check es_brake brake_pressure and aeb_status limits
   if (msg->addr == MSG_SUBARU_ES_Brake) {
     int es_brake_pressure = GET_BYTES(msg, 2, 2);
+    uint8_t aeb_status = msg->data[4] & 0x0FU;
     violation |= longitudinal_brake_checks(es_brake_pressure, SUBARU_LONG_LIMITS);
+    violation |= (aeb_status != 0U);
   }
 
   // check es_distance cruise_throttle limits
@@ -182,7 +187,9 @@ static bool subaru_tx_hook(const CANPacket_t *msg) {
     bool cruise_cancel = (msg->data[7] >> 0) & 1U;
 
     if (subaru_longitudinal) {
+      bool cruise_epb = GET_BIT(msg, 38U);
       violation |= longitudinal_gas_checks(cruise_throttle, SUBARU_LONG_LIMITS);
+      violation |= cruise_epb;
     } else {
       // If openpilot is not controlling long, only allow ES_Distance for cruise cancel requests,
       // (when Cruise_Cancel is true, and Cruise_Throttle is inactive)

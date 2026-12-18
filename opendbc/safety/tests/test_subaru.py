@@ -155,6 +155,21 @@ class TestSubaruLongitudinalSafetyBase(TestSubaruSafetyBase, common.Longitudinal
   def test_rpm_safety_check(self):
     self._generic_limit_safety_check(self._send_rpm_msg, self.MIN_RPM, self.MAX_RPM, 0, self.MAX_POSSIBLE_RPM, 1)
 
+  def test_aeb_status_blocked(self):
+    for controls_allowed in (False, True):
+      self.safety.set_controls_allowed(controls_allowed)
+      for aeb in range(16):
+        msg = self.packer.make_can_msg_safety("ES_Brake", self.ALT_MAIN_BUS, {"Brake_Pressure": 0, "AEB_Status": aeb})
+        self.assertEqual(aeb == 0, self._tx(msg))
+
+  def test_cruise_epb_blocked(self):
+    for controls_allowed in (False, True):
+      self.safety.set_controls_allowed(controls_allowed)
+      for epb in (0, 1):
+        msg = self.packer.make_can_msg_safety("ES_Distance", self.ALT_MAIN_BUS,
+                                              {"Cruise_Throttle": self.INACTIVE_GAS, "Cruise_EPB": epb})
+        self.assertEqual(epb == 0, self._tx(msg))
+
   def _send_brake_msg(self, brake):
     values = {"Brake_Pressure": brake}
     return self.packer.make_can_msg_safety("ES_Brake", self.ALT_MAIN_BUS, values)
@@ -208,6 +223,36 @@ class TestSubaruGen1LongitudinalSafety(TestSubaruLongitudinalSafetyBase, TestSub
   RELAY_MALFUNCTION_ADDRS = {SUBARU_MAIN_BUS: (SubaruMsg.ES_LKAS, SubaruMsg.ES_DashStatus, SubaruMsg.ES_LKAS_State,
                                                SubaruMsg.ES_Infotainment, SubaruMsg.ES_Brake, SubaruMsg.ES_Status,
                                                SubaruMsg.ES_Distance)}
+
+  def test_longitudinal_takes_priority_over_stop_and_go(self):
+    # Positive control: with stock long (param=0) and SP STOP_AND_GO=1, bus 2 Throttle/Brake_Pedal TX are allowed.
+    # With LONG and SP STOP_AND_GO=1, longitudinal takes priority and those bus 2 spoof frames stay blocked.
+    self.safety.set_current_safety_param_sp(1)
+    try:
+      self.safety.set_safety_hooks(CarParams.SafetyModel.subaru, 0)
+      self.safety.set_controls_allowed(True)
+      self.assertTrue(self._tx(self.packer.make_can_msg_safety("Throttle", SUBARU_CAM_BUS, {"Throttle_Pedal": 5})))
+      self.assertTrue(self._tx(self.packer.make_can_msg_safety("Brake_Pedal", SUBARU_CAM_BUS, {"Speed": 3})))
+
+      self.safety.set_safety_hooks(CarParams.SafetyModel.subaru, self.FLAGS)
+      self.safety.set_controls_allowed(True)
+      self.assertFalse(self._tx(self.packer.make_can_msg_safety("Throttle", SUBARU_CAM_BUS, {"Throttle_Pedal": 5})))
+      self.assertFalse(self._tx(self.packer.make_can_msg_safety("Brake_Pedal", SUBARU_CAM_BUS, {"Speed": 3})))
+    finally:
+      self.safety.set_current_safety_param_sp(0)
+
+  def test_mads_button_resets_and_reengages(self):
+    self.safety.set_mads_params(True, False, False)
+    self._rx(self._lkas_button_msg(False, 2))
+    self.assertEqual(self.safety.get_mads_button_press(), 1)
+    self._rx(self._lkas_button_msg(False, 0))
+    self.assertEqual(self.safety.get_mads_button_press(), 0)
+    self.safety.set_controls_allowed_lateral(False)
+    self.safety.set_controls_requested_lateral(False)
+    self._rx(self._lkas_button_msg(False, 0))
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
+    self._rx(self._lkas_button_msg(False, 2))
+    self.assertTrue(self.safety.get_controls_allowed_lateral())
 
 
 class TestSubaruGen2LongitudinalSafety(TestSubaruLongitudinalSafetyBase, TestSubaruGen2TorqueSafetyBase):

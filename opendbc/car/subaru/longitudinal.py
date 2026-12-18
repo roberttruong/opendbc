@@ -45,6 +45,11 @@ BRAKE_DRAG = 0.0111     # m/s^2 per m/s
 BRAKE_OFFSET = -0.088   # m/s^2
 
 RPM_STANDSTILL = 100  # what EyeSight sends while holding the car stopped
+STOP_HOLD_ACCEL = -0.5  # m/s^2 equivalent flat hold (~125 brake pressure, similar to EyeSight's ~117)
+HILL_ACCEL_MAX = 2.0  # m/s^2 (~20% road grade clamp for G_Sensor - aEgo)
+STANDSTILL_ENTER_SPEED = 0.05  # m/s
+STANDSTILL_EXIT_SPEED = 0.25   # m/s
+STOP_BLEND_SPEED = 0.5         # m/s, blend rolling stop decel into standstill hold
 
 
 def interp2d(x: float, y: float, x_bp: list[float], y_bp: list[float], table: list[list[int]]) -> float:
@@ -53,19 +58,42 @@ def interp2d(x: float, y: float, x_bp: list[float], y_bp: list[float], table: li
   return float(np.interp(x, x_bp, column))
 
 
-def get_long_command(accel: float, hill: float, v_ego: float, braking_prev: bool) -> tuple[int, int, int, bool]:
-  """Returns (Cruise_Throttle, Cruise_RPM, Brake_Pressure, braking) for a requested accel."""
+def get_long_command(accel: float, hill: float, v_ego: float, braking_prev: bool,
+                     stopping: bool = False, standstill_hold_prev: bool = False) -> tuple[int, int, int, bool, bool]:
+  """Returns (Cruise_Throttle, Cruise_RPM, Brake_Pressure, braking, standstill_hold) for a requested accel."""
   v_ego = max(v_ego, 0.)
-  target = accel + hill
+  hill = float(np.clip(hill, -HILL_ACCEL_MAX, HILL_ACCEL_MAX))
 
-  brake_start = float(np.interp(v_ego, BRAKE_START_BP, BRAKE_START_V))
-  braking = target < (brake_start + BRAKE_HYSTERESIS if braking_prev else brake_start)
+  # Latch once stopped for the entire stopping episode (clears immediately when stopping=False or disengage)
+  standstill_hold = stopping and (v_ego <= STANDSTILL_ENTER_SPEED or standstill_hold_prev)
+
+  if stopping:
+    # At standstill, static friction must oppose gravity in BOTH uphill and downhill directions.
+    hold_target = STOP_HOLD_ACCEL - abs(hill)
+    # While still rolling forward to a stop, uphill gravity assists deceleration without pulling into throttle.
+    rolling_target = min(accel + hill, 0.)
+    alpha = float(np.interp(v_ego, [STANDSTILL_ENTER_SPEED, STOP_BLEND_SPEED], [0., 1.]))
+    blend_target = hold_target + alpha * (rolling_target - hold_target)
+    if standstill_hold and v_ego < STANDSTILL_EXIT_SPEED:
+      target = hold_target
+    elif standstill_hold:
+      # Slipped past exit hysteresis while still stopping: allow stronger braking (downhill),
+      # but never drop below static hold across consecutive frames (uphill rollback).
+      target = min(blend_target, hold_target)
+    else:
+      target = blend_target
+    braking = True
+  else:
+    target = accel + hill
+    brake_start = float(np.interp(v_ego, BRAKE_START_BP, BRAKE_START_V))
+    braking = target < (brake_start + BRAKE_HYSTERESIS if braking_prev else brake_start)
 
   if braking:
     throttle = CarControllerParams.THROTTLE_ENGINE_BRAKE
     brake = (-target - BRAKE_DRAG * v_ego - BRAKE_OFFSET) / BRAKE_GAIN
     # hold the CVT ratio needed to cruise at this speed, like EyeSight
-    rpm = interp2d(v_ego, 0., SPEED_BP, ACCEL_BP, RPM) if v_ego > 0.1 else RPM_STANDSTILL
+    at_standstill = (standstill_hold and v_ego < STANDSTILL_EXIT_SPEED) or v_ego <= STANDSTILL_ENTER_SPEED
+    rpm = RPM_STANDSTILL if at_standstill else interp2d(v_ego, 0., SPEED_BP, ACCEL_BP, RPM)
   else:
     throttle = interp2d(v_ego, target, SPEED_BP, ACCEL_BP, THROTTLE)
     rpm = interp2d(v_ego, target, SPEED_BP, ACCEL_BP, RPM)
@@ -74,4 +102,4 @@ def get_long_command(accel: float, hill: float, v_ego: float, braking_prev: bool
   throttle = int(np.clip(round(throttle), CarControllerParams.THROTTLE_MIN, CarControllerParams.THROTTLE_MAX))
   rpm = int(np.clip(round(rpm), CarControllerParams.RPM_MIN, CarControllerParams.RPM_MAX))
   brake = int(np.clip(round(brake), CarControllerParams.BRAKE_MIN, CarControllerParams.BRAKE_MAX))
-  return throttle, rpm, brake, braking
+  return throttle, rpm, brake, braking, standstill_hold

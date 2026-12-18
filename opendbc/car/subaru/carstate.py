@@ -1,4 +1,5 @@
 import copy
+import numpy as np
 from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, structs
 from opendbc.car.common.conversions import Conversions as CV
@@ -6,7 +7,7 @@ from opendbc.car.interfaces import CarStateBase
 from opendbc.car.subaru.values import DBC, CanBus, SubaruFlags
 from opendbc.car import CanSignalRateCalculator, DT_CTRL
 from opendbc.car.common.filter_simple import FirstOrderFilter
-from opendbc.car.subaru.longitudinal import LONG_TABLE_CARS
+from opendbc.car.subaru.longitudinal import HILL_ACCEL_MAX, LONG_TABLE_CARS
 
 from opendbc.sunnypilot.car.subaru.mads import MadsCarState
 from opendbc.sunnypilot.car.subaru.stop_and_go import SnGCarState
@@ -60,9 +61,6 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
     )
     ret.standstill = ret.vEgoRaw == 0
 
-    if self.CP.carFingerprint in LONG_TABLE_CARS:
-      self.hill_accel = self.hill_filter.update(cp.vl["G_Sensor"]["Longitudinal"] - ret.aEgo)
-
     # continuous blinker signals for assisted lane change
     ret.leftBlinker, ret.rightBlinker = self.update_blinker_from_lamp(50, cp.vl["Dashlights"]["LEFT_BLINKER"],
                                                                       cp.vl["Dashlights"]["RIGHT_BLINKER"])
@@ -74,6 +72,20 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
     cp_transmission = cp_alt if self.CP.flags & SubaruFlags.HYBRID else cp
     can_gear = int(cp_transmission.vl["Transmission"]["Gear"])
     ret.gearShifter = self.parse_gear_shifter(self.shifter_values.get(can_gear, None))
+
+    if self.CP.openpilotLongitudinalControl and self.CP.carFingerprint in LONG_TABLE_CARS:
+      g_long = cp.vl["G_Sensor"]["Longitudinal"]
+      if cp.ts_nanos["G_Sensor"]["Longitudinal"] > 0:
+        if ret.gearShifter == structs.CarState.GearShifter.reverse:
+          if ret.standstill:
+            self.hill_accel = self.hill_filter.update(float(np.clip(g_long, -HILL_ACCEL_MAX, HILL_ACCEL_MAX)))
+          else:
+            # Unsigned wheel speeds flip aEgo sign in reverse; clear so a driveway grade doesn't linger into Drive
+            self.hill_filter.x = 0.
+            self.hill_accel = 0.
+        else:
+          raw_hill = float(np.clip(g_long - ret.aEgo, -HILL_ACCEL_MAX, HILL_ACCEL_MAX))
+          self.hill_accel = self.hill_filter.update(raw_hill)
 
     if not (self.CP.flags & SubaruFlags.LKAS_ANGLE):
       ret.steeringAngleDeg = cp.vl["Steering_Torque"]["Steering_Angle"]
@@ -129,7 +141,7 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
     else:
       ret.steerFaultTemporary = cp.vl["Steering_Torque"]["Steer_Warning"] == 1
       ret.cruiseState.nonAdaptive = cp_cam.vl["ES_DashStatus"]["Conventional_Cruise"] == 1
-      ret.cruiseState.standstill = cp_cam.vl["ES_DashStatus"]["Cruise_State"] == 3
+      ret.cruiseState.standstill = (not self.CP.openpilotLongitudinalControl) and (cp_cam.vl["ES_DashStatus"]["Cruise_State"] == 3)
       ret.stockFcw = (cp_cam.vl["ES_LKAS_State"]["LKAS_Alert"] == 1) or \
                      (cp_cam.vl["ES_LKAS_State"]["LKAS_Alert"] == 2)
 
@@ -139,7 +151,9 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
       # TODO: Hybrid cars don't have ES_Distance, need a replacement
       if not (self.CP.flags & SubaruFlags.HYBRID):
         # 8 is known AEB, there are a few other values related to AEB we ignore
-        ret.stockAeb = (cp_es_distance.vl["ES_Brake"]["AEB_Status"] == 8) and \
+        # Stock AEB braking on ES_Brake is blocked when openpilot controls longitudinal
+        ret.stockAeb = (not self.CP.openpilotLongitudinalControl) and \
+                       (cp_es_distance.vl["ES_Brake"]["AEB_Status"] == 8) and \
                        (cp_es_distance.vl["ES_Brake"]["Brake_Pressure"] != 0)
 
         self.es_status_msg = copy.copy(cp_es_brake.vl["ES_Status"])

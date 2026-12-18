@@ -57,6 +57,7 @@ def create_es_distance(packer, frame, es_distance_msg, bus, pcm_cancel_cmd, long
     # Do not disable openpilot on Eyesight Soft Disable, if openpilot is controlling long
     values["Cruise_Soft_Disable"] = 0
     values["Cruise_Fault"] = 0
+    values["Cruise_EPB"] = 0
 
     values["Cruise_Brake_Active"] = brake_cmd
 
@@ -131,7 +132,7 @@ def create_es_lkas_state(packer, frame, es_lkas_state_msg, enabled, visual_alert
   return packer.make_can_msg("ES_LKAS_State", CanBus.main, values)
 
 
-def create_es_dashstatus(packer, frame, dashstatus_msg, enabled, long_enabled, long_active, lead_visible):
+def create_es_dashstatus(packer, frame, dashstatus_msg, enabled, long_enabled, long_active, lead_visible, brake_lights = False):
   values = {s: dashstatus_msg[s] for s in [
     "CHECKSUM",
     "PCB_Off",
@@ -165,10 +166,13 @@ def create_es_dashstatus(packer, frame, dashstatus_msg, enabled, long_enabled, l
 
   if long_enabled:
     values["Cruise_State"] = 0
-    # TODO: Cruise_Activated_dash should respect gas pressed and standstill stock behavior
-    values["Cruise_Activated_Dash"] = enabled
+    values["Cruise_State_Msg"] = 0
+    values["Cruise_Status_Msg"] = 0
+    values["Cruise_Soft_Disable"] = 0
+    values["Cruise_Activated_Dash"] = long_active
     values["Cruise_Disengaged_Dash"] = 0
     values["Car_Follow"] = int(lead_visible)
+    values["Brake_Lights"] = int(brake_lights)
 
     values["PCB_Off"] = 1 # AEB is not preserved, so show the PCB_Off on dash
     values["LDW_Off"] = 0
@@ -197,6 +201,7 @@ def create_es_brake(packer, frame, es_brake_msg, long_enabled, long_active, brak
   values["COUNTER"] = frame % 0x10
 
   if long_enabled:
+    values["AEB_Status"] = 0
     values["Cruise_Brake_Fault"] = 0
     values["Cruise_Activated"] = long_active
 
@@ -208,7 +213,7 @@ def create_es_brake(packer, frame, es_brake_msg, long_enabled, long_active, brak
   return packer.make_can_msg("ES_Brake", CanBus.main, values)
 
 
-def create_es_status(packer, frame, es_status_msg, long_enabled, long_active, cruise_rpm):
+def create_es_status(packer, frame, es_status_msg, long_enabled, long_active, cruise_rpm, brake_lights = False):
   values = {s: es_status_msg[s] for s in [
     "CHECKSUM",
     "Signal1",
@@ -225,6 +230,8 @@ def create_es_status(packer, frame, es_status_msg, long_enabled, long_active, cr
   if long_enabled:
     values["Cruise_RPM"] = cruise_rpm
     values["Cruise_Fault"] = 0
+    values["Cruise_Hold"] = 0
+    values["Brake_Lights"] = int(brake_lights)
 
     values["Cruise_Activated"] = long_active
 
