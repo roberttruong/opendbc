@@ -78,6 +78,10 @@
 // used to represent floating point vehicle speed in a sample_t
 #define VEHICLE_SPEED_FACTOR 1000.0f
 #define MAX_RT_INTERVAL 250000U
+// Subaru camera copies: pedal values the panda saw in the last 100 ms
+#define SUBARU_PEDAL_HISTORY_LEN 10U
+// the camera's AEB stays blocked under openpilot longitudinal
+#define ALT_EXP_DISABLE_STOCK_AEB 2
 
 // Conversions
 #define KPH_TO_MS (1.0f / 3.6f)
@@ -356,6 +360,15 @@ typedef struct {
   // sunnypilot
   int gas_interceptor_prev;
 
+  // Subaru openpilot longitudinal, see modes/subaru.h
+  uint8_t subaru_throttle_pedal[SUBARU_PEDAL_HISTORY_LEN];
+  uint8_t subaru_throttle_pedal_idx;
+  bool subaru_brake_pedal[SUBARU_PEDAL_HISTORY_LEN];
+  uint8_t subaru_brake_pedal_idx;
+  bool subaru_stock_aeb;
+  bool subaru_collision_warning;
+  int subaru_brake;
+
   // MADS, see sunnypilot/mads.h
   ButtonState mads_button_press;
   MADSState m_mads_state;
@@ -428,6 +441,7 @@ typedef struct {
   bool hyundai_ccnc;
 
   bool subaru_stop_and_go;
+  bool subaru_camera_echo;
 
   bool tesla_fsd_14;
   uint8_t tesla_mads_screen_button_fingers;  // touch points for a MADS button press, 0 = disabled

@@ -35,7 +35,8 @@ class TestSubaruLongitudinal(unittest.TestCase):
           a, hill, v, braking_prev, stopping=stopping, standstill_hold_prev=held_prev,
           min_hold_hill=abs(hill), car_fingerprint=plat,
         )
-        assert P.THROTTLE_MIN <= throttle <= P.THROTTLE_MAX
+        thr_ceil = min(float(np.interp(v, P.THROTTLE_MAX_BP, P.THROTTLE_MAX_V)), P.THROTTLE_MAX)
+        assert P.THROTTLE_MIN <= throttle <= thr_ceil
         assert P.RPM_MIN <= rpm <= P.RPM_MAX
         assert P.BRAKE_MIN <= brake <= P.BRAKE_MAX
         if braking:
@@ -156,9 +157,9 @@ class TestSubaruLongitudinal(unittest.TestCase):
     cp_for = CarInterface.get_params(CAR.SUBARU_FORESTER, fp, [], alpha_long=False, is_release=False, docs=False)
     assert CarInterface.get_pid_accel_limits(cp_imp, None, 0., 10.) == (ACCEL_MIN, ACCEL_MAX)
     assert CarInterface.get_pid_accel_limits(cp_imp, None, 10., 10.) == (ACCEL_MIN, ACCEL_MAX)
-    assert CarInterface.get_pid_accel_limits(cp_imp, None, 20., 20.) == (ACCEL_MIN, 1.4)
-    assert CarInterface.get_pid_accel_limits(cp_imp, None, 30., 30.) == (ACCEL_MIN, 1.0)
-    assert CarInterface.get_pid_accel_limits(cp_imp, None, 35., 35.) == (ACCEL_MIN, 0.8)
+    assert CarInterface.get_pid_accel_limits(cp_imp, None, 20., 20.) == (ACCEL_MIN, 1.6)
+    assert CarInterface.get_pid_accel_limits(cp_imp, None, 30., 30.) == (ACCEL_MIN, 1.4)
+    assert CarInterface.get_pid_accel_limits(cp_imp, None, 35., 35.) == (ACCEL_MIN, 1.2)
     assert CarInterface.get_pid_accel_limits(cp_for, None, 30., 30.) == (ACCEL_MIN, ACCEL_MAX)
 
   def test_carstate_standstill_filters_g_sensor_directly(self):
@@ -255,9 +256,13 @@ class TestSubaruLongitudinal(unittest.TestCase):
       if op_long:
         assert not (cp_sp.flags & SubaruFlagsSP.STOP_AND_GO)
         assert not (cp_sp.safetyParam & SubaruSafetyFlagsSP.STOP_AND_GO)
+        assert cp_sp.flags & SubaruFlagsSP.CAMERA_ECHO
+        assert cp_sp.safetyParam & SubaruSafetyFlagsSP.CAMERA_ECHO
       else:
         assert cp_sp.flags & SubaruFlagsSP.STOP_AND_GO
         assert cp_sp.safetyParam & SubaruSafetyFlagsSP.STOP_AND_GO
+        assert not (cp_sp.flags & SubaruFlagsSP.CAMERA_ECHO)
+        assert not (cp_sp.safetyParam & SubaruSafetyFlagsSP.CAMERA_ECHO)
 
       # Defense in depth: SnGCarController stays disabled even if flag was already set
       cp_sp_forced = structs.CarParamsSP(flags=SubaruFlagsSP.STOP_AND_GO.value)
@@ -314,6 +319,199 @@ class TestSubaruLongitudinal(unittest.TestCase):
     assert parser.vl["ES_Brake"]["Brake_Pressure"] == 0
     assert parser.vl["ES_Distance"]["Cruise_Throttle"] == P.THROTTLE_INACTIVE
     assert parser.vl["ES_Status"]["Cruise_RPM"] == P.RPM_MIN
+
+  def test_highway_throttle_uncapped_above_3400(self):
+    # At 30 m/s uphill/accel, uncapped 2D table delivers > 3400 up to the 4100 speed-dependent ceiling
+    throttle, _, brake, braking, _ = get_long_command(1.0, 0.5, 30., False)
+    assert not braking and brake == 0 and 3800 <= throttle <= P.THROTTLE_MAX
+
+  def test_camera_echo_and_aeb_mirror(self):
+    fp = gen_empty_fingerprint()
+    cp = CarInterface.get_params(CAR.SUBARU_IMPREZA_2020, fp, [], alpha_long=True, is_release=False, docs=False)
+    cp_sp = CarInterface.get_params_sp(cp, CAR.SUBARU_IMPREZA_2020, fp, [], alpha_long=True, is_release_sp=False, docs=False)
+    _initialize_stop_and_go(cp, cp_sp, {})
+    ci = CarInterface(cp, cp_sp)
+    ci.update([])
+
+    # Camera asks for AEB with 300 brake -> controller mirrors stock_aeb and zeroes throttle/RPM
+    ci.CS.es_brake_msg["AEB_Status"] = 8
+    ci.CS.es_brake_msg["Brake_Pressure"] = 300
+    ci.CS.es_brake_msg["Cruise_Brake_Active"] = 1
+    ci.CS.es_distance_msg["Cruise_Throttle"] = 2400
+    ci.CS.brake_status_msg["Brake"] = 0
+    ci.CS.throttle_msg["Throttle_Pedal"] = 0
+
+    cc = structs.CarControl(enabled=True, latActive=True, longActive=True)
+    cc.actuators.accel = 1.0
+    cc.actuators.longControlState = LongControlState.pid
+    _, sends = ci.apply(cc.as_reader(), structs.CarControlSP(), 0)
+    assert ci.CC.stock_aeb
+    assert ci.CC.cruise_throttle == P.THROTTLE_MIN
+    assert ci.CC.cruise_rpm == P.RPM_MIN
+
+    # Camera echo emits Brake_Status and Throttle on bus 2
+    cam_parser = CANParser(DBC[CAR.SUBARU_IMPREZA_2020]["pt"], [("Brake_Status", 50), ("Throttle", 100)], 2)
+    cam_parser.update([(0, sends)])
+    assert len(cam_parser.vl_all["Brake_Status"]["ES_Brake"]) == 1
+    assert cam_parser.vl["Brake_Status"]["ES_Brake"] == 1
+    assert len(cam_parser.vl_all["Throttle"]["Throttle_Cruise"]) == 1
+    assert cam_parser.vl["Throttle"]["Throttle_Cruise"] == 41  # SUBARU_IMPREZA_2020 at 2400
+
+    # Release AEB and simulate camera ACC standstill hold -> openpilot pull-away sets leaving_hold + gas tap
+    ci.CS.es_brake_msg["AEB_Status"] = 0
+    ci.CS.es_brake_msg["Brake_Pressure"] = 200
+    ci.CS.es_brake_msg["Cruise_Brake_Active"] = 1
+    ci.CS.es_brake_msg["Cruise_Activated"] = 1
+    ci.CS.out.cruiseState.enabled = True
+    ci.CS.out.standstill = True
+    ci.CS.out.vEgo = 0.0
+    ci.CC.stock_aeb = False
+    ci.CC.frame = 5
+    _, sends_pull = ci.apply(cc.as_reader(), structs.CarControlSP(), 50_000_000)
+    assert ci.CC.leaving_hold
+    assert ci.CC.brake_last == 0
+    assert ci.CC.throttle_last > P.THROTTLE_INACTIVE
+    cam_parser.update([(50_000_000, sends_pull)])
+    assert cam_parser.vl["Throttle"]["Throttle_Pedal"] == 5
+
+    # Gas tap continues across initial creep (vEgo = 0.5 < 1.8 m/s) even after standstill drops
+    ci.CS.out.standstill = False
+    ci.CS.out.vEgo = 0.5
+    ci.CC.frame = 6
+    _, sends_creep = ci.apply(cc.as_reader(), structs.CarControlSP(), 60_000_000)
+    assert ci.CC.leaving_hold
+    cam_parser.update([(60_000_000, sends_creep)])
+    assert cam_parser.vl["Throttle"]["Throttle_Pedal"] == 5
+
+    # Sudden AEB on non-%5 frame immediately stops gas tap and clears leaving_hold at 100 Hz
+    ci.CS.es_brake_msg["AEB_Status"] = 8
+    ci.CS.es_brake_msg["Brake_Pressure"] = 300
+    ci.CC.frame = 7
+    _, sends_aeb = ci.apply(cc.as_reader(), structs.CarControlSP(), 70_000_000)
+    assert ci.CC.stock_aeb and not ci.CC.leaving_hold
+    cam_parser.update([(70_000_000, sends_aeb)])
+    assert cam_parser.vl["Throttle"]["Throttle_Pedal"] == 0
+
+    # Downhill standstill pull-away (hill=-0.8, accel=+0.5 -> still needs light brake) still triggers leaving_hold
+    ci.CS.es_brake_msg["AEB_Status"] = 0
+    ci.CS.es_brake_msg["Brake_Pressure"] = 200
+    ci.CS.out.standstill = True
+    ci.CS.out.vEgo = 0.0
+    ci.CS.hill_accel = -0.8
+    ci.CC.stock_aeb = False
+    cc.actuators.accel = 0.5
+    ci.CC.frame = 10
+    _, sends_dh = ci.apply(cc.as_reader(), structs.CarControlSP(), 100_000_000)
+    assert ci.CC.leaving_hold
+    assert ci.CC.cruise_brake < 200  # not trapped at camera's 200 hold by mirror_cam
+    cam_parser.update([(100_000_000, sends_dh)])
+    assert cam_parser.vl["Throttle"]["Throttle_Pedal"] == 5
+
+    # Exceeding 1.8 m/s clears leaving_hold and allows mirror_cam
+    ci.CS.out.standstill = False
+    ci.CS.out.vEgo = 2.0
+    ci.CS.hill_accel = 0.0
+    ci.CC.frame = 15
+    ci.apply(cc.as_reader(), structs.CarControlSP(), 150_000_000)
+    assert not ci.CC.leaving_hold
+    assert ci.CC.cruise_brake == 200
+    assert ci.CC.cruise_throttle == P.THROTTLE_MIN
+
+    # Post-AEB wind-down: AEB_Status drops 8 -> 0 while camera still brakes at 400 -> stock_aeb stays True
+    # and mirror_cam must NOT run or poison brake_last
+    ci.CS.es_brake_msg["AEB_Status"] = 8
+    ci.CS.es_brake_msg["Brake_Pressure"] = 400
+    ci.CS.es_brake_msg["Cruise_Brake_Active"] = 1
+    ci.CC.brake_last = 0
+    ci.CC.cruise_brake = 0
+    ci.CC.frame = 20
+    ci.apply(cc.as_reader(), structs.CarControlSP(), 200_000_000)
+    assert ci.CC.stock_aeb
+    ci.CS.es_brake_msg["AEB_Status"] = 0
+    ci.CC.frame = 25
+    ci.apply(cc.as_reader(), structs.CarControlSP(), 250_000_000)
+    assert ci.CC.stock_aeb
+    assert ci.CC.brake_last == 0  # mirror_cam did not overwrite cruise_brake with 400
+
+    # Gas-tap timeout: staying at standstill for > GAS_TAP_MAX_FRAMES (200) stops tapping permanently without looping
+    ci.CC.stock_aeb = False
+    ci.CS.es_brake_msg["AEB_Status"] = 0
+    ci.CS.es_brake_msg["Brake_Pressure"] = 200
+    ci.CS.es_brake_msg["Cruise_Brake_Active"] = 1
+    ci.CS.out.standstill = True
+    ci.CS.out.vEgo = 0.0
+    ci.CC.gas_tap_frames = 0
+    ci.CC.leaving_hold = False
+    for f in range(30, 245):
+      ci.CC.frame = f
+      _, sends_loop = ci.apply(cc.as_reader(), structs.CarControlSP(), f * 10_000_000)
+      cam_parser.update([(f * 10_000_000, sends_loop)])
+      if f >= 231:
+        assert not ci.CC.leaving_hold
+        assert cam_parser.vl["Throttle"]["Throttle_Pedal"] == 0
+
+  def test_brake_lamp_immediate_on_hard_brake(self):
+    fp = gen_empty_fingerprint()
+    cp = CarInterface.get_params(CAR.SUBARU_IMPREZA_2020, fp, [], alpha_long=True, is_release=False, docs=False)
+    cp_sp = CarInterface.get_params_sp(cp, CAR.SUBARU_IMPREZA_2020, fp, [], alpha_long=True, is_release_sp=False, docs=False)
+    ci = CarInterface(cp, cp_sp)
+    ci.update([])
+
+    cc = structs.CarControl(enabled=True, latActive=True, longActive=True)
+    cc.actuators.accel = -2.0
+    cc.actuators.longControlState = LongControlState.pid
+    ci.CS.out.vEgo = 20.0
+    ci.CS.out.aEgo = 0.0
+    # Must stay lit across 15 consecutive frames with lagged aEgo=0.0 (no strobing)
+    for f in range(15):
+      ci.CC.frame = f
+      ci.apply(cc.as_reader(), structs.CarControlSP(), f * 10_000_000)
+      assert ci.CC.cruise_brake >= 150
+      assert ci.CC.brake_lamp, f"brake_lamp strobed off on frame {f}"
+
+  def test_high_angle_cut_and_distance_bars(self):
+    fp = gen_empty_fingerprint()
+    cp = CarInterface.get_params(CAR.SUBARU_IMPREZA_2020, fp, [], alpha_long=True, is_release=False, docs=False)
+    cp_sp = CarInterface.get_params_sp(cp, CAR.SUBARU_IMPREZA_2020, fp, [], alpha_long=True, is_release_sp=False, docs=False)
+    ci = CarInterface(cp, cp_sp)
+    packer = CANPacker(DBC[CAR.SUBARU_IMPREZA_2020]["pt"])
+    ci.update([])
+
+    # Hands-off at 90 deg VDC angle and 20 km/h triggers high_angle_cut -> steerFaultTemporary + highAngleCut
+    msgs = [
+      packer.make_can_msg("Brake_Pressure_L_R", 0, {"Steering_Angle": 90.0}),
+      packer.make_can_msg("Brake_Pedal", 0, {"Speed": 20.0}),
+      packer.make_can_msg("Steering_Torque", 0, {"Steer_Torque_Sensor": 0}),
+      packer.make_can_msg("ES_DashStatus", 2, {"Cruise_Distance": 3}),
+    ]
+    cs, cs_sp = ci.update([(10_000_000, msgs)])
+    assert cs.steerFaultTemporary and cs_sp.highAngleCut
+    assert cs_sp.distanceBars == 3
+
+    # Angle drops to 82 (still in hysteresis band >= 80) -> stays cut
+    msgs = [
+      packer.make_can_msg("Brake_Pressure_L_R", 0, {"Steering_Angle": 82.0}),
+      packer.make_can_msg("Brake_Pedal", 0, {"Speed": 20.0}),
+    ]
+    cs, cs_sp = ci.update([(20_000_000, msgs)])
+    assert cs.steerFaultTemporary and cs_sp.highAngleCut
+
+    # Angle drops below 80 -> restores
+    msgs = [
+      packer.make_can_msg("Brake_Pressure_L_R", 0, {"Steering_Angle": 78.0}),
+      packer.make_can_msg("Brake_Pedal", 0, {"Speed": 20.0}),
+    ]
+    cs, cs_sp = ci.update([(30_000_000, msgs)])
+    assert not cs.steerFaultTemporary and not cs_sp.highAngleCut
+
+    # Hands-on (>= 120) suppresses cut even at 95 deg
+    msgs = [
+      packer.make_can_msg("Brake_Pressure_L_R", 0, {"Steering_Angle": 95.0}),
+      packer.make_can_msg("Brake_Pedal", 0, {"Speed": 20.0}),
+      packer.make_can_msg("Steering_Torque", 0, {"Steer_Torque_Sensor": 130}),
+    ]
+    cs, cs_sp = ci.update([(40_000_000, msgs)])
+    assert not cs.steerFaultTemporary and not cs_sp.highAngleCut
 
 
 if __name__ == "__main__":

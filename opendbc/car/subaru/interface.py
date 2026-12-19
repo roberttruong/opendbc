@@ -66,7 +66,8 @@ class CarInterface(CarInterfaceBase):
       ret.lateralTuning.init('pid')
       ret.lateralTuning.pid.kf = 0.00005
       ret.lateralTuning.pid.kiBP, ret.lateralTuning.pid.kpBP = [[0., 14., 23.], [0., 14., 23.]]
-      ret.lateralTuning.pid.kpV, ret.lateralTuning.pid.kiV = [[0.045, 0.042, 0.20], [0.04, 0.035, 0.045]]
+      # Raised low-speed kpV and made monotonic (fixes 5x higher curvature error below 55 km/h)
+      ret.lateralTuning.pid.kpV, ret.lateralTuning.pid.kiV = [[0.12, 0.15, 0.20], [0.04, 0.035, 0.045]]
 
     elif candidate == CAR.SUBARU_CROSSTREK_HYBRID:
       ret.steerActuatorDelay = 0.1
@@ -102,18 +103,18 @@ class CarInterface(CarInterfaceBase):
       ret.safetyConfigs[0].safetyParam |= SubaruSafetyFlags.LONG.value
 
     if candidate in LONG_TABLE_CARS:
-      # throttle response lags the command by ~0.3 s; the integrator absorbs per-car offsets from the feedforward tables
-      ret.longitudinalActuatorDelay = 0.3
+      # Empirical peak throttle lag across 21 SUBARU_IMPREZA_2020 cars is ~0.4 s
+      ret.longitudinalActuatorDelay = 0.4
       ret.longitudinalTuning.kiBP = [0., 35.]
-      ret.longitudinalTuning.kiV = [0.15, 0.1]
+      ret.longitudinalTuning.kiV = [0.20, 0.15]
 
     return ret
 
   @staticmethod
   def get_pid_accel_limits(CP, CP_SP, current_speed, cruise_speed):
     if CP.carFingerprint in LONG_TABLE_CARS:
-      # Taper upper accel limit with speed to limit integrator windup when FB20/TR580 throttle saturates on grades
-      accel_max = float(np.interp(current_speed, [10., 20., 30., 35.], [ACCEL_MAX, 1.4, 1.0, 0.8]))
+      # Mild high-speed taper with the 4100 speed-dependent throttle ceiling to limit integrator windup on grades
+      accel_max = float(np.interp(current_speed, [10., 20., 30., 35.], [ACCEL_MAX, 1.6, 1.4, 1.2]))
       return ACCEL_MIN, accel_max
     return ACCEL_MIN, ACCEL_MAX
 

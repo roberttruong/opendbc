@@ -170,16 +170,22 @@ def _initialize_radar_tracks(CP: structs.CarParams, CP_SP: structs.CarParamsSP,
 
 
 def _initialize_stop_and_go(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:
-  if CP.brand == 'subaru' and not CP.openpilotLongitudinalControl and not CP.flags & (SubaruFlags.GLOBAL_GEN2 | SubaruFlags.HYBRID):
-    stop_and_go = int(params_dict.get("SubaruStopAndGo", 0)) == 1
-    stop_and_go_manual_parking_brake = int(params_dict.get("SubaruStopAndGoManualParkingBrake", 0)) == 1
+  if CP.brand == 'subaru' and not CP.flags & (SubaruFlags.GLOBAL_GEN2 | SubaruFlags.HYBRID):
+    if not CP.openpilotLongitudinalControl:
+      stop_and_go = int(params_dict.get("SubaruStopAndGo", 0)) == 1
+      stop_and_go_manual_parking_brake = int(params_dict.get("SubaruStopAndGoManualParkingBrake", 0)) == 1
 
-    if stop_and_go:
-      CP_SP.flags |= SubaruFlagsSP.STOP_AND_GO.value
-    if stop_and_go_manual_parking_brake:
-      CP_SP.flags |= SubaruFlagsSP.STOP_AND_GO_MANUAL_PARKING_BRAKE.value
-    if stop_and_go or stop_and_go_manual_parking_brake:
-      CP_SP.safetyParam |= SubaruSafetyFlagsSP.STOP_AND_GO
+      if stop_and_go:
+        CP_SP.flags |= SubaruFlagsSP.STOP_AND_GO.value
+      if stop_and_go_manual_parking_brake:
+        CP_SP.flags |= SubaruFlagsSP.STOP_AND_GO_MANUAL_PARKING_BRAKE.value
+      if stop_and_go or stop_and_go_manual_parking_brake:
+        CP_SP.safetyParam |= SubaruSafetyFlagsSP.STOP_AND_GO
+    elif not CP.flags & SubaruFlags.PREGLOBAL:
+      # Under openpilot longitudinal on global gen1, echo Brake_Status and Throttle to the camera
+      # carrying the response its own ACC command expects so EyeSight stays fault-free (keeps PCB/LDW/AEB)
+      CP_SP.flags |= SubaruFlagsSP.CAMERA_ECHO.value
+      CP_SP.safetyParam |= SubaruSafetyFlagsSP.CAMERA_ECHO
 
 
 def _initialize_toyota(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:

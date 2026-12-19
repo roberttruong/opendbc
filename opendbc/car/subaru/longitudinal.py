@@ -13,12 +13,12 @@ ACCEL_BP = [-1.0, -0.5, 0., 0.25, 0.5, 1.0, 1.5, 2.0]  # m/s^2, requested accel 
 THROTTLE = [
   [1520, 1660, 1810, 1960, 2130, 2310, 2500, 2700],
   [1460, 1700, 1940, 2180, 2410, 2640, 2870, 3090],
-  [1400, 1740, 2070, 2400, 2690, 2960, 3220, 3400],
-  [1320, 1770, 2210, 2620, 2970, 3270, 3400, 3400],
-  [1230, 1810, 2380, 2870, 3230, 3400, 3400, 3400],
-  [1140, 1830, 2530, 3100, 3400, 3400, 3400, 3400],
-  [1060, 1860, 2680, 3300, 3400, 3400, 3400, 3400],
-  [1010, 1950, 2860, 3400, 3400, 3400, 3400, 3400],
+  [1400, 1740, 2070, 2400, 2690, 2960, 3220, 3450],
+  [1320, 1770, 2210, 2620, 2970, 3270, 3500, 3665],
+  [1230, 1810, 2380, 2870, 3230, 3500, 3660, 3780],
+  [1140, 1830, 2530, 3100, 3450, 3660, 3810, 3940],
+  [1060, 1860, 2680, 3300, 3570, 3780, 3930, 4050],
+  [1010, 1950, 2860, 3490, 3710, 3890, 4010, 4100],
 ]
 
 # Cruise_RPM is an engine speed target that the CVT follows
@@ -112,7 +112,9 @@ def get_long_command(accel: float, hill: float, v_ego: float, braking_prev: bool
     rpm = interp2d(v_ego, target, SPEED_BP, ACCEL_BP, RPM)
     brake = CarControllerParams.BRAKE_MIN
 
-  throttle = int(np.clip(round(throttle), CarControllerParams.THROTTLE_MIN, CarControllerParams.THROTTLE_MAX))
+  thr_ceiling = min(float(np.interp(v_ego, CarControllerParams.THROTTLE_MAX_BP, CarControllerParams.THROTTLE_MAX_V)),
+                    CarControllerParams.THROTTLE_MAX)
+  throttle = int(np.clip(round(throttle), CarControllerParams.THROTTLE_MIN, thr_ceiling))
   rpm = int(np.clip(round(rpm), CarControllerParams.RPM_MIN, CarControllerParams.RPM_MAX))
   brake = int(np.clip(round(brake), CarControllerParams.BRAKE_MIN, CarControllerParams.BRAKE_MAX))
   return throttle, rpm, brake, braking, standstill_hold

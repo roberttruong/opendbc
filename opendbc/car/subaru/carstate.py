@@ -8,9 +8,16 @@ from opendbc.car.subaru.values import DBC, CanBus, SubaruFlags
 from opendbc.car import CanSignalRateCalculator, DT_CTRL
 from opendbc.car.common.filter_simple import FirstOrderFilter
 from opendbc.car.subaru.longitudinal import HILL_ACCEL_MAX, LONG_TABLE_CARS
+from opendbc.safety import ALTERNATIVE_EXPERIENCE
 
 from opendbc.sunnypilot.car.subaru.mads import MadsCarState
 from opendbc.sunnypilot.car.subaru.stop_and_go import SnGCarState
+
+# High-angle EPS fault prevention for global gen1 STEER_RATE_LIMITED cars (VDC angle >= 90 deg, < 50 km/h, hands-off)
+HIGH_ANGLE_CUT_DEG = 88
+HIGH_ANGLE_RESTORE_DEG = 80
+HIGH_ANGLE_GATE_SPEED_KPH = 50
+HIGH_ANGLE_HANDS_ON_TORQUE = 120
 
 
 class CarState(CarStateBase, MadsCarState, SnGCarState):
@@ -22,6 +29,8 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
     self.shifter_values = can_define.dv["Transmission"]["Gear"]
 
     self.angle_rate_calulator = CanSignalRateCalculator(50)
+    self.high_angle_cut = False
+    self.brake_lights = False
 
     # road grade as an acceleration (uphill > 0): the accelerometer also feels gravity on a slope
     self.hill_accel = 0.
@@ -37,8 +46,10 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
     throttle_msg = cp.vl["Throttle"] if not (self.CP.flags & SubaruFlags.HYBRID) else cp_alt.vl["Throttle_Hybrid"]
     ret.gasPressed = throttle_msg["Throttle_Pedal"] > 1e-5
     if self.CP.flags & SubaruFlags.PREGLOBAL:
+      self.brake_lights = False
       ret.brakePressed = cp.vl["Brake_Pedal"]["Brake_Pedal"] > 0
     else:
+      self.brake_lights = bool(cp.vl["Brake_Pedal"]["Brake_Lights"])
       cp_brakes = cp_alt if self.CP.flags & SubaruFlags.GLOBAL_GEN2 else cp
       ret.brakePressed = cp_brakes.vl["Brake_Status"]["Brake"] == 1
 
@@ -139,7 +150,16 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
       self.cruise_button = cp_cam.vl["ES_Distance"]["Cruise_Button"]
       self.ready = not cp_cam.vl["ES_DashStatus"]["Not_Ready_Startup"]
     else:
-      ret.steerFaultTemporary = cp.vl["Steering_Torque"]["Steer_Warning"] == 1
+      if (self.CP.flags & SubaruFlags.STEER_RATE_LIMITED) and not (self.CP.flags & SubaruFlags.GLOBAL_GEN2):
+        gate_angle = abs(cp.vl["Brake_Pressure_L_R"]["Steering_Angle"])
+        gate_armed = cp.vl["Brake_Pedal"]["Speed"] < HIGH_ANGLE_GATE_SPEED_KPH
+        hands_on = abs(ret.steeringTorque) >= HIGH_ANGLE_HANDS_ON_TORQUE
+        if gate_armed and gate_angle >= HIGH_ANGLE_CUT_DEG and not hands_on:
+          self.high_angle_cut = True
+        elif gate_angle < HIGH_ANGLE_RESTORE_DEG or not gate_armed:
+          self.high_angle_cut = False
+      ret_sp.highAngleCut = self.high_angle_cut
+      ret.steerFaultTemporary = cp.vl["Steering_Torque"]["Steer_Warning"] == 1 or self.high_angle_cut
       ret.cruiseState.nonAdaptive = cp_cam.vl["ES_DashStatus"]["Conventional_Cruise"] == 1
       ret.cruiseState.standstill = (not self.CP.openpilotLongitudinalControl) and (cp_cam.vl["ES_DashStatus"]["Cruise_State"] == 3)
       ret.stockFcw = (cp_cam.vl["ES_LKAS_State"]["LKAS_Alert"] == 1) or \
@@ -150,10 +170,13 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
 
       # TODO: Hybrid cars don't have ES_Distance, need a replacement
       if not (self.CP.flags & SubaruFlags.HYBRID):
-        # 8 is known AEB, there are a few other values related to AEB we ignore
-        # Stock AEB braking on ES_Brake is blocked when openpilot controls longitudinal
-        ret.stockAeb = (not self.CP.openpilotLongitudinalControl) and \
-                       (cp_es_distance.vl["ES_Brake"]["AEB_Status"] == 8) and \
+        # AEB_Status 8 is actuation, 4 and 12 its related states; panda forwards the camera's frame
+        # under gen1 longitudinal unless DISABLE_STOCK_AEB is set
+        stock_aeb_allowed = not (self.CP.openpilotLongitudinalControl and
+                                 (bool(self.CP.flags & SubaruFlags.DISABLE_EYESIGHT) or
+                                  bool(self.CP.alternativeExperience & ALTERNATIVE_EXPERIENCE.DISABLE_STOCK_AEB)))
+        ret.stockAeb = stock_aeb_allowed and \
+                       (cp_es_distance.vl["ES_Brake"]["AEB_Status"] != 0) and \
                        (cp_es_distance.vl["ES_Brake"]["Brake_Pressure"] != 0)
 
         self.es_status_msg = copy.copy(cp_es_brake.vl["ES_Status"])
@@ -163,6 +186,8 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
       self.es_distance_msg = copy.copy(cp_es_distance.vl["ES_Distance"])
 
     self.es_dashstatus_msg = copy.copy(cp_cam.vl["ES_DashStatus"])
+    # The camera keeps the wheel rocker's follow-distance setting, 1 to 4, 0 with cruise main off
+    ret_sp.distanceBars = int(cp_cam.vl["ES_DashStatus"].get("Cruise_Distance", 0))
     if self.CP.flags & SubaruFlags.SEND_INFOTAINMENT:
       self.es_infotainment_msg = copy.copy(cp_cam.vl["ES_Infotainment"])
 

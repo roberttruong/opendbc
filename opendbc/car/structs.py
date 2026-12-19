@@ -166,3 +166,5 @@ class CarControlSP:
 @auto_dataclass
 class CarStateSP:
   speedLimit: float = auto_field()
+  distanceBars: int = auto_field()
+  highAngleCut: bool = auto_field()

@@ -29,13 +29,23 @@ class CarControllerParams:
       self.STEER_MAX = 2047
 
   THROTTLE_MIN = 808
-  THROTTLE_MAX = 3400
+  THROTTLE_MAX = 4100
+  # Speed-indexed gas ceiling matching subaru.h SUBARU_MAX_GAS_LOOKUP (~+2.0 m/s^2 across speeds)
+  THROTTLE_MAX_BP = [0.0, 15.0, 29.0]  # m/s
+  THROTTLE_MAX_V = [2618, 3514, 4250]  # counts
 
   THROTTLE_INACTIVE     = 1818   # corresponds to zero acceleration
   THROTTLE_ENGINE_BRAKE = 808    # while braking, eyesight sets throttle to this, probably for engine braking
 
   BRAKE_MIN = 0
   BRAKE_MAX = 600                # about -3.5m/s2 from testing
+  # Follow the camera's brake-lamp rule so gentle downhill drag doesn't flash brake lights
+  BRAKE_LAMP_ON = 80
+  BRAKE_LAMP_OFF = 20
+  BRAKE_LAMP_DELAY = 0.4  # s
+  BRAKE_LAMP_DECEL_ON = -0.7  # m/s^2 of aEgo to light them
+  BRAKE_LAMP_DECEL_OFF = -0.4  # m/s^2 to keep them lit
+  BRAKE_LAMP_DECEL_V = (5.0, 6.0)  # m/s hysteresis band below which counts alone decide
 
   RPM_MIN = 0
   RPM_MAX = 3600
