@@ -205,17 +205,21 @@ class TestSubaruGen1LongitudinalSafety(TestSubaruLongitudinalSafetyBase, TestSub
   def test_longitudinal_takes_priority_over_stop_and_go(self):
     # Positive control: with stock long (param=0) and SP STOP_AND_GO=1, bus 2 Throttle/Brake_Pedal TX are allowed.
     # With LONG and SP STOP_AND_GO=1, longitudinal takes priority and those bus 2 spoof frames stay blocked.
-    self.safety.set_current_safety_param_sp(1)
+    self.safety.set_current_safety_param_sp(SubaruSafetyFlagsSP.STOP_AND_GO)
     try:
       self.safety.set_safety_hooks(CarParams.SafetyModel.subaru, 0)
       self.safety.set_controls_allowed(True)
       self.assertTrue(self._tx(self.packer.make_can_msg_safety("Throttle", SUBARU_CAM_BUS, {"Throttle_Pedal": 5})))
       self.assertTrue(self._tx(self.packer.make_can_msg_safety("Brake_Pedal", SUBARU_CAM_BUS, {"Speed": 3})))
+      self.assertEqual(-1, self.safety.safety_fwd_hook(SUBARU_MAIN_BUS, SubaruMsg.Throttle))
+      self.assertEqual(-1, self.safety.safety_fwd_hook(SUBARU_MAIN_BUS, SubaruMsg.Brake_Pedal))
 
       self.safety.set_safety_hooks(CarParams.SafetyModel.subaru, self.SAFETY_PARAM)
       self.safety.set_controls_allowed(True)
       self.assertFalse(self._tx(self.packer.make_can_msg_safety("Throttle", SUBARU_CAM_BUS, {"Throttle_Pedal": 5})))
       self.assertFalse(self._tx(self.packer.make_can_msg_safety("Brake_Pedal", SUBARU_CAM_BUS, {"Speed": 3})))
+      self.assertEqual(SUBARU_CAM_BUS, self.safety.safety_fwd_hook(SUBARU_MAIN_BUS, SubaruMsg.Throttle))
+      self.assertEqual(SUBARU_CAM_BUS, self.safety.safety_fwd_hook(SUBARU_MAIN_BUS, SubaruMsg.Brake_Pedal))
     finally:
       self.safety.set_current_safety_param_sp(0)
 
@@ -256,11 +260,13 @@ class TestSubaruGen2LongitudinalSafety(TestSubaruLongitudinalSafetyBase, TestSub
 
     # Tester present is allowed for gen2 long to keep eyesight disabled
     self.assertTrue(self._tx(self._es_uds_msg(tester_present)))
+    self.assertFalse(self._tx(self._es_uds_msg(b'\x02\x3E\x80\x00\x00\x00\x00\x01')))
 
     # Non-Tester present is not allowed
     self.assertFalse(self._tx(self._es_uds_msg(not_tester_present)))
 
-    # Only button_did is allowed to be read via UDS
+    # Only button_did with zero trailing bytes is allowed to be read via UDS
+    self.assertFalse(self._tx(self._es_uds_msg(b'\x03\x22\x11\x30\x00\x00\x00\x01')))
     for did in range(0xFFFF):
       should_tx = (did == button_did)
       self.assertEqual(self._tx(self._es_uds_msg(self._rdbi_msg(did))), should_tx)

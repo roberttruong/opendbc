@@ -76,13 +76,13 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
     if self.CP.openpilotLongitudinalControl and self.CP.carFingerprint in LONG_TABLE_CARS:
       g_long = cp.vl["G_Sensor"]["Longitudinal"]
       if cp.ts_nanos["G_Sensor"]["Longitudinal"] > 0:
-        if ret.gearShifter == structs.CarState.GearShifter.reverse:
-          if ret.standstill:
-            self.hill_accel = self.hill_filter.update(float(np.clip(g_long, -HILL_ACCEL_MAX, HILL_ACCEL_MAX)))
-          else:
-            # Unsigned wheel speeds flip aEgo sign in reverse; clear so a driveway grade doesn't linger into Drive
-            self.hill_filter.x = 0.
-            self.hill_accel = 0.
+        if ret.standstill:
+          # Kinematic accel is zero at standstill; filter g_long directly to avoid v_ego_kf aEgo lag spikes
+          self.hill_accel = self.hill_filter.update(float(np.clip(g_long, -HILL_ACCEL_MAX, HILL_ACCEL_MAX)))
+        elif ret.gearShifter == structs.CarState.GearShifter.reverse:
+          # Unsigned wheel speeds flip aEgo sign in reverse; clear so a driveway grade doesn't linger into Drive
+          self.hill_filter.x = 0.
+          self.hill_accel = 0.
         else:
           raw_hill = float(np.clip(g_long - ret.aEgo, -HILL_ACCEL_MAX, HILL_ACCEL_MAX))
           self.hill_accel = self.hill_filter.update(raw_hill)

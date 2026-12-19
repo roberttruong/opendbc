@@ -4,7 +4,7 @@ from opendbc.car import Bus, make_tester_present_msg, structs
 from opendbc.car.lateral import apply_driver_steer_torque_limits, common_fault_avoidance
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.subaru import subarucan
-from opendbc.car.subaru.longitudinal import LONG_TABLE_CARS, get_long_command
+from opendbc.car.subaru.longitudinal import HILL_ACCEL_MAX, LONG_TABLE_CARS, get_long_command
 from opendbc.car.subaru.values import DBC, GLOBAL_ES_ADDR, CanBus, CarControllerParams, SubaruFlags
 
 from opendbc.sunnypilot.car.subaru.stop_and_go import SnGCarController
@@ -28,6 +28,7 @@ class CarController(CarControllerBase, SnGCarController):
     self.steer_rate_counter = 0
     self.braking = False
     self.standstill_hold = False
+    self.standstill_hold_hill = 0.
     self.cruise_throttle = CarControllerParams.THROTTLE_INACTIVE
     self.cruise_rpm = CarControllerParams.RPM_MIN
     self.cruise_brake = CarControllerParams.BRAKE_MIN
@@ -78,13 +79,21 @@ class CarController(CarControllerBase, SnGCarController):
       self.cruise_brake = CarControllerParams.BRAKE_MIN
       self.braking = False
       self.standstill_hold = False
+      self.standstill_hold_hill = 0.
     elif self.frame % 5 == 0:
       if self.CP.carFingerprint in LONG_TABLE_CARS:
         stopping = actuators.longControlState == LongControlState.stopping
+        if not stopping:
+          self.standstill_hold_hill = 0.
         self.cruise_throttle, self.cruise_rpm, self.cruise_brake, self.braking, self.standstill_hold = get_long_command(
           actuators.accel, CS.hill_accel, CS.out.vEgo, self.braking,
           stopping=stopping, standstill_hold_prev=self.standstill_hold,
+          min_hold_hill=self.standstill_hold_hill,
         )
+        if self.standstill_hold:
+          self.standstill_hold_hill = max(self.standstill_hold_hill, min(abs(CS.hill_accel), HILL_ACCEL_MAX))
+        else:
+          self.standstill_hold_hill = 0.
       else:
         apply_throttle = int(round(np.interp(actuators.accel, CarControllerParams.THROTTLE_LOOKUP_BP, CarControllerParams.THROTTLE_LOOKUP_V)))
         apply_rpm = int(round(np.interp(actuators.accel, CarControllerParams.RPM_LOOKUP_BP, CarControllerParams.RPM_LOOKUP_V)))

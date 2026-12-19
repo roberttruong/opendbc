@@ -3,9 +3,9 @@ import unittest
 
 import numpy as np
 
-from opendbc.can import CANParser
+from opendbc.can import CANPacker, CANParser
 from opendbc.car import structs
-from opendbc.car.interfaces import gen_empty_fingerprint
+from opendbc.car.interfaces import ACCEL_MAX, ACCEL_MIN, gen_empty_fingerprint
 from opendbc.car.subaru.interface import CarInterface
 from opendbc.car.subaru.longitudinal import ACCEL_BP, RPM, RPM_STANDSTILL, SPEED_BP, THROTTLE, get_long_command
 from opendbc.car.subaru.values import CAR, DBC, CarControllerParams as P
@@ -27,8 +27,12 @@ class TestSubaruLongitudinal(unittest.TestCase):
       assert all(len(row) == len(ACCEL_BP) for row in table)
 
   def test_within_safety_limits(self):
-    for v, a, hill, braking_prev, stopping in itertools.product(SPEEDS, ACCELS, HILLS, (False, True), (False, True)):
-      throttle, rpm, brake, _, _ = get_long_command(a, hill, v, braking_prev, stopping=stopping)
+    for v, a, hill, braking_prev, stopping, held_prev in itertools.product(
+      SPEEDS, ACCELS, HILLS, (False, True), (False, True), (False, True)
+    ):
+      throttle, rpm, brake, _, _ = get_long_command(
+        a, hill, v, braking_prev, stopping=stopping, standstill_hold_prev=held_prev, min_hold_hill=abs(hill)
+      )
       assert P.THROTTLE_MIN <= throttle <= P.THROTTLE_MAX
       assert P.RPM_MIN <= rpm <= P.RPM_MAX
       assert P.BRAKE_MIN <= brake <= P.BRAKE_MAX
@@ -118,6 +122,99 @@ class TestSubaruLongitudinal(unittest.TestCase):
     _, _, dh_hold, _, held = get_long_command(-2.0, -0.5, 0.0, True, stopping=True, standstill_hold_prev=False)
     _, _, dh_slip, _, held = get_long_command(-2.0, -0.5, 0.50, True, stopping=True, standstill_hold_prev=held)
     assert held and dh_slip > dh_hold + 100
+
+    # Monotonic min_hold_hill floor prevents unsigned rollback wheel-speed aEgo from decaying hold brake
+    _, _, peak_brk, _, held = get_long_command(-0.5, 1.2, 0.0, True, stopping=True, standstill_hold_prev=False)
+    _, _, floor_brk, _, held = get_long_command(-0.5, 0.2, 0.15, True, stopping=True, standstill_hold_prev=held, min_hold_hill=1.2)
+    assert held and abs(floor_brk - peak_brk) <= 2
+
+  def test_pid_accel_limits_speed_taper(self):
+    fp = gen_empty_fingerprint()
+    cp_imp = CarInterface.get_params(CAR.SUBARU_IMPREZA_2020, fp, [], alpha_long=True, is_release=False, docs=False)
+    cp_for = CarInterface.get_params(CAR.SUBARU_FORESTER, fp, [], alpha_long=False, is_release=False, docs=False)
+    assert CarInterface.get_pid_accel_limits(cp_imp, None, 0., 10.) == (ACCEL_MIN, ACCEL_MAX)
+    assert CarInterface.get_pid_accel_limits(cp_imp, None, 10., 10.) == (ACCEL_MIN, ACCEL_MAX)
+    assert CarInterface.get_pid_accel_limits(cp_imp, None, 20., 20.) == (ACCEL_MIN, 1.4)
+    assert CarInterface.get_pid_accel_limits(cp_imp, None, 30., 30.) == (ACCEL_MIN, 1.0)
+    assert CarInterface.get_pid_accel_limits(cp_imp, None, 35., 35.) == (ACCEL_MIN, 0.8)
+    assert CarInterface.get_pid_accel_limits(cp_for, None, 30., 30.) == (ACCEL_MIN, ACCEL_MAX)
+
+  def test_carstate_standstill_filters_g_sensor_directly(self):
+    fp = gen_empty_fingerprint()
+    cp = CarInterface.get_params(CAR.SUBARU_IMPREZA_2020, fp, [], alpha_long=True, is_release=False, docs=False)
+    cp_sp = CarInterface.get_params_sp(cp, CAR.SUBARU_IMPREZA_2020, fp, [], alpha_long=True, is_release_sp=False, docs=False)
+    ci = CarInterface(cp, cp_sp)
+    packer = CANPacker(DBC[CAR.SUBARU_IMPREZA_2020]["pt"])
+
+    # Simulate hard downhill stop: decelerate wheels to 0 so v_ego_kf has lagged negative aEgo,
+    # while G_Sensor reads -1.0 m/s^2 (downhill) in Drive (Gear=121).
+    # At standstill, hill_accel must filter g_long directly (negative), not g_long - aEgo (positive).
+    for i, kph in enumerate((20.0, 15.0, 10.0, 5.0, 0.0)):
+      ts = (i + 1) * 10_000_000
+      msgs = [
+        packer.make_can_msg("Wheel_Speeds", 0, {"FL": kph, "FR": kph, "RL": kph, "RR": kph}),
+        packer.make_can_msg("G_Sensor", 0, {"Longitudinal": -1.0}),
+        packer.make_can_msg("Transmission", 0, {"Gear": 121}),  # Drive
+      ]
+      cs, _ = ci.update([(ts, msgs)])
+    assert cs.standstill
+    assert cs.gearShifter == structs.CarState.GearShifter.drive
+    assert cs.aEgo < -1.0
+    hill_before = ci.CS.hill_accel
+    # Another standstill frame with lagged negative aEgo must move hill_accel further negative toward g_long (-1.0)
+    msgs = [
+      packer.make_can_msg("Wheel_Speeds", 0, {"FL": 0.0, "FR": 0.0, "RL": 0.0, "RR": 0.0}),
+      packer.make_can_msg("G_Sensor", 0, {"Longitudinal": -1.0}),
+      packer.make_can_msg("Transmission", 0, {"Gear": 121}),
+    ]
+    cs, _ = ci.update([(60_000_000, msgs)])
+    assert cs.standstill
+    assert ci.CS.hill_accel < hill_before
+
+  def test_carcontroller_standstill_hold_hill_floor_and_reset(self):
+    fp = gen_empty_fingerprint()
+    cp = CarInterface.get_params(CAR.SUBARU_IMPREZA_2020, fp, [], alpha_long=True, is_release=False, docs=False)
+    cp_sp = CarInterface.get_params_sp(cp, CAR.SUBARU_IMPREZA_2020, fp, [], alpha_long=True, is_release_sp=False, docs=False)
+    ci = CarInterface(cp, cp_sp)
+    ci.update([])
+
+    # Latch standstill on steep uphill (+1.2 m/s^2)
+    ci.CS.out.vEgo = 0.0
+    ci.CS.hill_accel = 1.2
+    cc = structs.CarControl(enabled=True, latActive=True, longActive=True)
+    cc.actuators.accel = -0.5
+    cc.actuators.longControlState = LongControlState.stopping
+    ci.apply(cc.as_reader(), structs.CarControlSP(), 0)
+    peak_brake = ci.CC.cruise_brake
+    assert ci.CC.standstill_hold and ci.CC.standstill_hold_hill == 1.2
+
+    # Simulated rollback: unsigned wheel speeds pull hill_accel down to 0.2 while still stopping -> hold brake stays pinned
+    ci.CS.out.vEgo = 0.15
+    ci.CS.hill_accel = 0.2
+    ci.CC.frame = 5
+    ci.apply(cc.as_reader(), structs.CarControlSP(), 50_000_000)
+    assert ci.CC.standstill_hold and ci.CC.standstill_hold_hill == 1.2
+    assert abs(ci.CC.cruise_brake - peak_brake) <= 2
+
+    # Exiting stopping to pid clears standstill_hold and standstill_hold_hill
+    cc.actuators.accel = 0.5
+    cc.actuators.longControlState = LongControlState.pid
+    ci.CC.frame = 10
+    ci.apply(cc.as_reader(), structs.CarControlSP(), 100_000_000)
+    assert not ci.CC.standstill_hold and ci.CC.standstill_hold_hill == 0.0
+
+    # Re-latch then disengage on non-%5 frame -> resets immediately
+    ci.CS.out.vEgo = 0.0
+    ci.CS.hill_accel = 1.0
+    cc.actuators.accel = -0.5
+    cc.actuators.longControlState = LongControlState.stopping
+    ci.CC.frame = 15
+    ci.apply(cc.as_reader(), structs.CarControlSP(), 150_000_000)
+    assert ci.CC.standstill_hold and ci.CC.standstill_hold_hill == 1.0
+    cc.longActive = False
+    ci.CC.frame = 16
+    ci.apply(cc.as_reader(), structs.CarControlSP(), 160_000_000)
+    assert not ci.CC.standstill_hold and ci.CC.standstill_hold_hill == 0.0
 
   def test_stopping_uphill_stays_braking(self):
     # While rolling to a stop on an uphill, positive grade must not pull stopping state into throttle

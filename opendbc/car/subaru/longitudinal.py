@@ -59,7 +59,8 @@ def interp2d(x: float, y: float, x_bp: list[float], y_bp: list[float], table: li
 
 
 def get_long_command(accel: float, hill: float, v_ego: float, braking_prev: bool,
-                     stopping: bool = False, standstill_hold_prev: bool = False) -> tuple[int, int, int, bool, bool]:
+                     stopping: bool = False, standstill_hold_prev: bool = False,
+                     min_hold_hill: float = 0.) -> tuple[int, int, int, bool, bool]:
   """Returns (Cruise_Throttle, Cruise_RPM, Brake_Pressure, braking, standstill_hold) for a requested accel."""
   v_ego = max(v_ego, 0.)
   hill = float(np.clip(hill, -HILL_ACCEL_MAX, HILL_ACCEL_MAX))
@@ -69,7 +70,9 @@ def get_long_command(accel: float, hill: float, v_ego: float, braking_prev: bool
 
   if stopping:
     # At standstill, static friction must oppose gravity in BOTH uphill and downhill directions.
-    hold_target = STOP_HOLD_ACCEL - abs(hill)
+    # Monotonic min_hold_hill floor prevents unsigned rollback wheel-speed aEgo from decaying hold pressure.
+    hold_hill = max(abs(hill), float(np.clip(min_hold_hill, 0., HILL_ACCEL_MAX))) if standstill_hold else abs(hill)
+    hold_target = STOP_HOLD_ACCEL - hold_hill
     # While still rolling forward to a stop, uphill gravity assists deceleration without pulling into throttle.
     rolling_target = min(accel + hill, 0.)
     alpha = float(np.interp(v_ego, [STANDSTILL_ENTER_SPEED, STOP_BLEND_SPEED], [0., 1.]))

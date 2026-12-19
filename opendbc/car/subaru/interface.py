@@ -1,6 +1,8 @@
+import numpy as np
+
 from opendbc.car import get_safety_config, structs, uds
 from opendbc.car.disable_ecu import disable_ecu
-from opendbc.car.interfaces import CarInterfaceBase
+from opendbc.car.interfaces import ACCEL_MAX, ACCEL_MIN, CarInterfaceBase
 from opendbc.car.subaru.carcontroller import CarController
 from opendbc.car.subaru.carstate import CarState
 from opendbc.car.subaru.longitudinal import LONG_TABLE_CARS
@@ -106,6 +108,14 @@ class CarInterface(CarInterfaceBase):
       ret.longitudinalTuning.kiV = [0.15, 0.1]
 
     return ret
+
+  @staticmethod
+  def get_pid_accel_limits(CP, CP_SP, current_speed, cruise_speed):
+    if CP.carFingerprint in LONG_TABLE_CARS:
+      # Taper upper accel limit with speed to limit integrator windup when FB20/TR580 throttle saturates on grades
+      accel_max = float(np.interp(current_speed, [10., 20., 30., 35.], [ACCEL_MAX, 1.4, 1.0, 0.8]))
+      return ACCEL_MIN, accel_max
+    return ACCEL_MIN, ACCEL_MAX
 
   @staticmethod
   def _get_params_sp(stock_cp: structs.CarParams, ret: structs.CarParamsSP, candidate, fingerprint: dict[int, dict[int, int]],
