@@ -39,13 +39,18 @@ BRAKE_START_BP = [0., 7.5, 12.5, 17.5, 22.5, 27.5, 33.]  # m/s
 BRAKE_START_V = [-0.1, -0.1, -0.25, -0.3, -0.4, -0.5, -0.55]  # m/s^2
 BRAKE_HYSTERESIS = 0.05  # m/s^2
 
-# decel + grade ~= BRAKE_GAIN * Brake_Pressure + BRAKE_DRAG * vEgo + BRAKE_OFFSET
-BRAKE_GAIN = 0.0047     # m/s^2 per count
-BRAKE_DRAG = 0.0111     # m/s^2 per m/s
-BRAKE_OFFSET = -0.088   # m/s^2
+# decel + grade ~= brake_gain * Brake_Pressure + brake_drag * vEgo + brake_offset
+# (brake_gain, brake_drag, brake_offset, stop_hold_accel)
+# SUBARU_IMPREZA_2020 empirically fitted across 8,941 steady-state braking samples (RMSE 0.17 m/s^2 vs G_Sensor;
+# flat standstill ~122 counts matching EyeSight's ~117, smooth onset ~16 counts at 45-65 km/h).
+# SUBARU_IMPREZA (2017-19) retains the original fleet fit until verified on-car.
+BRAKE_PARAMS: dict[str, tuple[float, float, float, float]] = {
+  CAR.SUBARU_IMPREZA: (0.0047, 0.0111, -0.088, -0.5),
+  CAR.SUBARU_IMPREZA_2020: (0.0080, 0.0080, 0.020, -1.0),
+}
+BRAKE_GAIN, BRAKE_DRAG, BRAKE_OFFSET, STOP_HOLD_ACCEL = BRAKE_PARAMS[CAR.SUBARU_IMPREZA_2020]
 
 RPM_STANDSTILL = 100  # what EyeSight sends while holding the car stopped
-STOP_HOLD_ACCEL = -0.5  # m/s^2 equivalent flat hold (~125 brake pressure, similar to EyeSight's ~117)
 HILL_ACCEL_MAX = 2.0  # m/s^2 (~20% road grade clamp for G_Sensor - aEgo)
 STANDSTILL_ENTER_SPEED = 0.05  # m/s
 STANDSTILL_EXIT_SPEED = 0.25   # m/s
@@ -60,8 +65,12 @@ def interp2d(x: float, y: float, x_bp: list[float], y_bp: list[float], table: li
 
 def get_long_command(accel: float, hill: float, v_ego: float, braking_prev: bool,
                      stopping: bool = False, standstill_hold_prev: bool = False,
-                     min_hold_hill: float = 0.) -> tuple[int, int, int, bool, bool]:
+                     min_hold_hill: float = 0.,
+                     car_fingerprint: str = CAR.SUBARU_IMPREZA_2020) -> tuple[int, int, int, bool, bool]:
   """Returns (Cruise_Throttle, Cruise_RPM, Brake_Pressure, braking, standstill_hold) for a requested accel."""
+  brake_gain, brake_drag, brake_offset, stop_hold_accel = BRAKE_PARAMS.get(
+    car_fingerprint, BRAKE_PARAMS[CAR.SUBARU_IMPREZA_2020]
+  )
   v_ego = max(v_ego, 0.)
   hill = float(np.clip(hill, -HILL_ACCEL_MAX, HILL_ACCEL_MAX))
 
@@ -72,7 +81,7 @@ def get_long_command(accel: float, hill: float, v_ego: float, braking_prev: bool
     # At standstill, static friction must oppose gravity in BOTH uphill and downhill directions.
     # Monotonic min_hold_hill floor prevents unsigned rollback wheel-speed aEgo from decaying hold pressure.
     hold_hill = max(abs(hill), float(np.clip(min_hold_hill, 0., HILL_ACCEL_MAX))) if standstill_hold else abs(hill)
-    hold_target = STOP_HOLD_ACCEL - hold_hill
+    hold_target = stop_hold_accel - hold_hill
     # While still rolling forward to a stop, uphill gravity assists deceleration without pulling into throttle.
     rolling_target = min(accel + hill, 0.)
     alpha = float(np.interp(v_ego, [STANDSTILL_ENTER_SPEED, STOP_BLEND_SPEED], [0., 1.]))
@@ -93,7 +102,8 @@ def get_long_command(accel: float, hill: float, v_ego: float, braking_prev: bool
 
   if braking:
     throttle = CarControllerParams.THROTTLE_ENGINE_BRAKE
-    brake = (-target - BRAKE_DRAG * v_ego - BRAKE_OFFSET) / BRAKE_GAIN
+    # Keep Brake_Pressure >= 1 whenever braking=True so Cruise_Throttle=808 always pairs with Cruise_Brake_Active=1
+    brake = max((-target - brake_drag * v_ego - brake_offset) / brake_gain, 1.)
     # hold the CVT ratio needed to cruise at this speed, like EyeSight
     at_standstill = (standstill_hold and v_ego < STANDSTILL_EXIT_SPEED) or v_ego <= STANDSTILL_ENTER_SPEED
     rpm = RPM_STANDSTILL if at_standstill else interp2d(v_ego, 0., SPEED_BP, ACCEL_BP, RPM)

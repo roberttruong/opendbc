@@ -17,7 +17,7 @@ LongControlState = structs.CarControl.Actuators.LongControlState
 
 SPEEDS = np.arange(0., 40.1, 1.)
 ACCELS = np.arange(-4., 3.01, 0.05)
-HILLS = [-1., -0.3, 0., 0.3, 1.]
+HILLS = [-2., -1., -0.3, 0., 0.3, 1., 2.]
 
 
 class TestSubaruLongitudinal(unittest.TestCase):
@@ -27,15 +27,21 @@ class TestSubaruLongitudinal(unittest.TestCase):
       assert all(len(row) == len(ACCEL_BP) for row in table)
 
   def test_within_safety_limits(self):
-    for v, a, hill, braking_prev, stopping, held_prev in itertools.product(
-      SPEEDS, ACCELS, HILLS, (False, True), (False, True), (False, True)
-    ):
-      throttle, rpm, brake, _, _ = get_long_command(
-        a, hill, v, braking_prev, stopping=stopping, standstill_hold_prev=held_prev, min_hold_hill=abs(hill)
-      )
-      assert P.THROTTLE_MIN <= throttle <= P.THROTTLE_MAX
-      assert P.RPM_MIN <= rpm <= P.RPM_MAX
-      assert P.BRAKE_MIN <= brake <= P.BRAKE_MAX
+    for plat in (CAR.SUBARU_IMPREZA, CAR.SUBARU_IMPREZA_2020):
+      for v, a, hill, braking_prev, stopping, held_prev in itertools.product(
+        SPEEDS, ACCELS, HILLS, (False, True), (False, True), (False, True)
+      ):
+        throttle, rpm, brake, braking, _ = get_long_command(
+          a, hill, v, braking_prev, stopping=stopping, standstill_hold_prev=held_prev,
+          min_hold_hill=abs(hill), car_fingerprint=plat,
+        )
+        assert P.THROTTLE_MIN <= throttle <= P.THROTTLE_MAX
+        assert P.RPM_MIN <= rpm <= P.RPM_MAX
+        assert P.BRAKE_MIN <= brake <= P.BRAKE_MAX
+        if braking:
+          assert throttle == P.THROTTLE_ENGINE_BRAKE and brake >= 1
+        else:
+          assert brake == 0
 
   def test_throttle_and_brake_exclusive(self):
     for v, a in itertools.product(SPEEDS, ACCELS):
@@ -69,23 +75,39 @@ class TestSubaruLongitudinal(unittest.TestCase):
     assert abs(throttle - 2680) < 20 and abs(rpm - 1870) < 20
 
   def test_hard_braking_saturates(self):
-    _, _, brake, braking, _ = get_long_command(-3.0, 0., 20., False)
+    # Extreme combined decel + steep downhill saturates cleanly at BRAKE_MAX
+    _, _, brake, braking, _ = get_long_command(-3.5, -1.5, 0., False)
     assert braking and brake == P.BRAKE_MAX
-    _, _, brake, _, _ = get_long_command(-2.0, 0., 20., False)
-    assert 0 < brake < P.BRAKE_MAX
+    _, _, brake, braking, _ = get_long_command(-2.0, 0., 20., False)
+    assert braking and 0 < brake < P.BRAKE_MAX
 
   def test_brake_hysteresis(self):
     # just above the 30 m/s brake threshold (-0.53): stays braking only if already braking
     assert not get_long_command(-0.51, 0., 30., False)[3]
     assert get_long_command(-0.51, 0., 30., True)[3]
 
+    # Low-speed hysteresis release band (7.5 m/s) stays braking with Brake_Pressure >= 1 (never 808 + brake=0)
+    throttle, _, brake, braking, _ = get_long_command(-0.07, 0., 7.5, True)
+    assert braking and throttle == P.THROTTLE_ENGINE_BRAKE and brake >= 1
+
+  def test_impreza_2020_vs_2017_brake_calibration(self):
+    # SUBARU_IMPREZA_2020 uses empirically fitted 0.0080 gain (gentler onset and accurate moderate decel)
+    _, _, bp_onset_2020, braking, _ = get_long_command(-0.26, 0., 12.5, False, car_fingerprint=CAR.SUBARU_IMPREZA_2020)
+    assert braking and 1 <= bp_onset_2020 <= 25
+    _, _, bp_mod_2020, _, _ = get_long_command(-1.5, 0., 10., False, car_fingerprint=CAR.SUBARU_IMPREZA_2020)
+    assert 160 <= bp_mod_2020 <= 190
+
+    # SUBARU_IMPREZA (2017-19) retains its original 0.0047 fleet calibration
+    _, _, bp_mod_2017, _, _ = get_long_command(-1.5, 0., 10., False, car_fingerprint=CAR.SUBARU_IMPREZA)
+    assert 300 <= bp_mod_2017 <= 330
+
   def test_standstill_hold(self):
-    throttle, rpm, brake, braking, _ = get_long_command(-0.5, 0., 0., True)
+    throttle, rpm, brake, braking, _ = get_long_command(-0.5, 0., 0., True, stopping=True)
     assert braking and throttle == P.THROTTLE_ENGINE_BRAKE and rpm == RPM_STANDSTILL
     assert 100 < brake < 150  # EyeSight holds the car with ~117
 
   def test_standstill_stopping_across_grades(self):
-    # Flat standstill holds near EyeSight's ~117-125 brake pressure even when stopAccel is -2.0.
+    # Flat standstill holds near EyeSight's ~117-122 brake pressure even when stopAccel is -2.0.
     throttle, rpm, flat_brake, braking, held = get_long_command(-2.0, 0., 0., True, stopping=True)
     assert braking and held and throttle == P.THROTTLE_ENGINE_BRAKE and rpm == RPM_STANDSTILL
     assert 100 < flat_brake < 150
@@ -94,7 +116,7 @@ class TestSubaruLongitudinal(unittest.TestCase):
     for hill in (-1.0, 1.0):
       throttle, rpm, grade_brake, braking, held = get_long_command(-2.0, hill, 0., True, stopping=True)
       assert braking and held and throttle == P.THROTTLE_ENGINE_BRAKE and rpm == RPM_STANDSTILL
-      assert grade_brake > flat_brake + 150
+      assert grade_brake > flat_brake + 100
 
   def test_stopping_blend_and_hysteresis(self):
     # Rolling down from 0.5 -> 0.05 m/s in stopping blends brake pressure smoothly (no cliff at 0.1 m/s).

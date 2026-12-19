@@ -89,6 +89,7 @@ class CarController(CarControllerBase, SnGCarController):
           actuators.accel, CS.hill_accel, CS.out.vEgo, self.braking,
           stopping=stopping, standstill_hold_prev=self.standstill_hold,
           min_hold_hill=self.standstill_hold_hill,
+          car_fingerprint=self.CP.carFingerprint,
         )
         if self.standstill_hold:
           self.standstill_hold_hill = max(self.standstill_hold_hill, min(abs(CS.hill_accel), HILL_ACCEL_MAX))
